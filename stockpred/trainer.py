@@ -10,6 +10,7 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score, brier_score
 from stockpred.config import TrainingConfig, SAVED_MODELS_DIR
 from stockpred.feature_engine import FeatureEngine, get_feature_description
 from stockpred.model_zoo import build_models
+from stockpred.evaluation import buy_and_hold_stats, signal_quality_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -296,6 +297,7 @@ class ModelTrainer:
 
         best_thresholds: Dict[str, float] = {}
         eval_metrics: Dict[str, Dict[str, Any]] = {}
+        next_returns_test = df_test["Next_Return"].to_numpy()
 
         for name, model in models_dict.items():
             try:
@@ -319,9 +321,12 @@ class ModelTrainer:
             eval_metrics[name] = {
                 **cls.classification_metrics(y_test, test_preds, probs_test),
                 "best_threshold": best_th,
+                # 방향성(순수 상승 AUC)·AUC 신뢰구간·롱/현금 전략 경제성 (stockpred/evaluation.py)
+                **signal_quality_metrics(y_test, next_returns_test, probs_test, test_preds, threshold),
             }
 
         baseline_metrics = cls.compute_baseline_metrics(y_train, y_test)
+        baseline_metrics.update(buy_and_hold_stats(next_returns_test))
 
         trainer = cls()
         trainer.asset_key = norm_key

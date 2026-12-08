@@ -2,6 +2,7 @@ import os
 import logging
 from datetime import datetime, timedelta
 from typing import Tuple, Optional
+from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 from stockpred.config import TrainingConfig, CACHE_DIR
@@ -47,7 +48,7 @@ class DataLoader:
         # 1. 재현성 중심 모드: 로컬 시드 CSV 우선 반환
         if not use_yfinance and not force_download and csv_path and os.path.exists(csv_path):
             df = DataLoader._load_local_csv(csv_path)
-            return df, asset_name, ticker
+            return DataLoader._finalize(df, asset_key), asset_name, ticker
 
         # 2. 캐시 또는 시드 CSV 베이스라인 확보
         existing_df = None
@@ -76,6 +77,8 @@ class DataLoader:
                 else:
                     df = new_df
 
+                # 미완성 일봉은 캐시에 저장하기 전에 제거합니다 (다음 실행 때 확정값으로 다시 받음)
+                df = DataLoader._finalize(df, asset_key)
                 if len(df) >= 50:
                     df.to_csv(cache_file, index=False)
                     return df, asset_name, ticker
@@ -83,9 +86,73 @@ class DataLoader:
             logger.warning(f"[{asset_key}] Yahoo Finance 다운로드 실패, 로컬 데이터로 대체합니다: {err}")
 
         if existing_df is not None and len(existing_df) >= 50:
-            return existing_df, asset_name, ticker
+            return DataLoader._finalize(existing_df, asset_key), asset_name, ticker
 
         raise ValueError(f"데이터를 가져올 수 없습니다: {identifier} ({ticker})")
+
+    @staticmethod
+    def drop_unfinalized_bars(df: pd.DataFrame, now: Optional[datetime] = None) -> pd.DataFrame:
+        """
+        아직 확정되지 않은 일봉(장중 또는 장 마감 직후 받은 당일 데이터)을 제거합니다.
+
+        거래일 D의 일봉은 뉴욕 시각 D일 MARKET_CLOSE_HOUR_ET + DATA_FINALIZE_DELAY_HOURS 이후에만 확정값으로 봅니다.
+        장중에 받은 일봉으로 예측하면 '덜 끝난 하루'의 종가·거래량이 피처에 들어가고,
+        전날 행의 정답(target)도 확정되지 않은 수익률로 계산됩니다.
+
+        Args:
+            now: 기준 시각 (timezone 포함 권장, 없으면 현재 시각). 테스트에서 시각을 고정할 때 사용합니다.
+        """
+        if df is None or df.empty:
+            return df
+        tz = ZoneInfo(TrainingConfig.MARKET_TIMEZONE)
+        if now is None:
+            now_et = datetime.now(tz)
+        elif now.tzinfo is None:
+            now_et = now.replace(tzinfo=tz)  # timezone 없는 시각은 뉴욕 시각으로 간주
+        else:
+            now_et = now.astimezone(tz)
+        cutoff = now_et - timedelta(
+            hours=TrainingConfig.MARKET_CLOSE_HOUR_ET + TrainingConfig.DATA_FINALIZE_DELAY_HOURS
+        )
+        # 세션 날짜 D가 확정되려면 D + (마감 시각 + 지연) <= now, 즉 D <= (now - 마감 시각 - 지연)의 날짜
+        last_final_date = cutoff.strftime("%Y%m%d")
+        dates = df["date"].astype(str).str.replace("-", "")
+        mask = dates <= last_final_date
+        dropped = int((~mask).sum())
+        if dropped:
+            logger.warning(
+                f"아직 확정되지 않은 일봉 {dropped}개를 제외합니다 "
+                f"({', '.join(dates[~mask].tolist())}; 뉴욕 기준 확정 가능 최신 거래일: {last_final_date})"
+            )
+        return df[mask].reset_index(drop=True)
+
+    @staticmethod
+    def check_last_bar_volume(df: pd.DataFrame, label: str = "") -> Optional[float]:
+        """
+        마지막 행 거래량이 직전 20거래일 중앙값보다 지나치게 작으면 경고합니다 (행은 삭제하지 않음).
+        미완성 거래량이 들어간 캐시/CSV를 찾아내기 위한 안전장치입니다.
+
+        Returns:
+            마지막 행 거래량 / 직전 20일 중앙값 (계산할 수 없으면 None)
+        """
+        if df is None or len(df) < 21:
+            return None
+        median_prev = float(df["volume"].iloc[-21:-1].median())
+        if median_prev <= 0:
+            return None
+        ratio = float(df["volume"].iloc[-1]) / median_prev
+        if ratio < TrainingConfig.SUSPICIOUS_VOLUME_RATIO:
+            logger.warning(
+                f"[{label}] 마지막 거래일({df['date'].iloc[-1]}) 거래량이 직전 20일 중앙값의 {ratio:.0%}입니다. "
+                "장 마감 직후 받은 미완성 데이터일 수 있으니 --yfinance로 다시 받아 확인하세요."
+            )
+        return ratio
+
+    @staticmethod
+    def _finalize(df: pd.DataFrame, label: str = "") -> pd.DataFrame:
+        df = DataLoader.drop_unfinalized_bars(df)
+        DataLoader.check_last_bar_volume(df, label)
+        return df
 
     @staticmethod
     def _load_local_csv(file_path: str) -> pd.DataFrame:

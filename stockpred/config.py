@@ -30,6 +30,8 @@ class TrainingConfig:
       상승/하락 판정은 어차피 Validation에서 고른 결정 임계값으로 하므로 보정이 없어도 한쪽으로 쏠리지 않습니다.
     - POOLED_TRAINING_ASSETS: {대상 자산: [함께 학습할 보조 자산]}. 보조 자산의 '테스트 시작일 이전' 행을
       학습 데이터에 합칩니다. Nasdaq 100은 S&P 500과 합쳐 학습할 때 AUC가 올랐고, S&P 500은 반대였습니다.
+    - DATA_FINALIZE_DELAY_HOURS: 장 마감 후 몇 시간이 지나야 당일 일봉을 확정값으로 볼지 (기본: 8시간)
+    - EVAL_COST_BPS: 경제성 평가(롱/현금 전략)에서 포지션 전환 1회당 거래 비용 (기본: 2bp)
     """
     WINDOW_SIZE: int = 5
     THRESHOLD: float = 0.002
@@ -42,6 +44,25 @@ class TrainingConfig:
     POOLED_TRAINING_ASSETS = {
         "Nasdaq100": ["SnP500"],
     }
+
+    # 확정 거래일 판정 (장중·장 마감 직후의 미완성 일봉 차단)
+    # Yahoo Finance는 장중에 당일 일봉을 내주고, 지수 거래량은 장 마감 후 몇 시간 뒤에야 확정됩니다.
+    # (실제로 시드 CSV 260923의 마지막 행은 종가는 확정값이었지만 거래량이 최종값의 14~60%에 불과했습니다.)
+    # 거래일 D의 일봉은 뉴욕 시각 D일 MARKET_CLOSE_HOUR_ET + DATA_FINALIZE_DELAY_HOURS 이후에만 사용합니다.
+    MARKET_TIMEZONE: str = "America/New_York"
+    MARKET_CLOSE_HOUR_ET: int = 16
+    DATA_FINALIZE_DELAY_HOURS: int = 8  # 16시 + 8시간 = 뉴욕 자정 (한국 시각 오후 1~2시)
+    # 마지막 행 거래량이 직전 20일 중앙값의 이 비율보다 작으면 경고합니다 (자동 삭제는 하지 않음:
+    # 반일장·Yahoo 데이터 이상으로 확정 일봉도 0.12까지 내려간 적이 있습니다).
+    SUSPICIOUS_VOLUME_RATIO: float = 0.3
+
+    # 평가 지표 설정
+    # - EVAL_COST_BPS: 롱/현금 전환 1회당 거래 비용 (bp, 0.01% 단위)
+    # - EVAL_BOOTSTRAP_BLOCK_DAYS / EVAL_BOOTSTRAP_SAMPLES: AUC 신뢰구간용 블록 부트스트랩 설정
+    #   (시계열 자기상관을 보존하려고 연속된 20거래일 단위로 다시 뽑습니다)
+    EVAL_COST_BPS: float = 2.0
+    EVAL_BOOTSTRAP_BLOCK_DAYS: int = 20
+    EVAL_BOOTSTRAP_SAMPLES: int = 500
 
     # 임계값(Decision Threshold) 탐색 범위
     # 불균형 보정을 끄면 확률이 기저율(약 0.42~0.46) 주변에 분포하므로 하한을 0.30까지 넓혀 둡니다.

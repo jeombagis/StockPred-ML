@@ -28,6 +28,71 @@ def _baseline_hit_ratio(targets, majority: int, lookback: int):
     return round(float((recent == majority).mean()) * 100, 1)
 
 
+def _fmt(value, spec: str, suffix: str = "") -> str:
+    return "-" if value is None else f"{value:{spec}}{suffix}"
+
+
+def _print_signal_quality_table(summary_rows):
+    """방향성(순수 상승 AUC)·AUC 신뢰구간·롱/현금 전략 경제성 표 (stockpred/evaluation.py 참고)"""
+    cost = TrainingConfig.EVAL_COST_BPS
+    print("\n### 🧭 방향성·경제성 검증 (Out-of-Sample Test Set)")
+    print(
+        f"> `방향 AUC`는 '익일 수익률 > 0'(순수 상승) 기준 AUC, `큰 하락 AUC`는 같은 확률로 "
+        f"'익일 수익률 < -{TrainingConfig.THRESHOLD:.1%}'를 가른 AUC입니다. 둘 다 0.5보다 크면 모델이 방향보다 "
+        f"**변동성**을 맞히고 있다는 뜻입니다. `AUC 95% CI`는 {TrainingConfig.EVAL_BOOTSTRAP_BLOCK_DAYS}거래일 "
+        f"블록 부트스트랩 구간이며, 하한이 0.5 이하면 우연과 구분되지 않습니다. 전략은 신호가 '상승'인 날만 "
+        f"익일 종가까지 보유하는 롱/현금 전략(전환 1회당 {cost:g}bp 비용)이고, `무작위 백분위`는 같은 보유 일수를 "
+        f"무작위 날짜에 배치했을 때보다 나은 비율입니다(0.5 근처 = 날짜 선택 능력 없음).\n"
+    )
+    print(
+        "| 지수 (Asset) | 모델 (Model) | 방향 AUC | 큰 하락 AUC | AUC 95% CI | 보유 비율 "
+        "| 전략 누적수익 | 전략 Sharpe | 무작위 백분위 |"
+    )
+    print("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    warnings_out = []
+    # 자산별 Buy & Hold 지표 (Baseline 행에 저장됨, 표에서는 모델 행 뒤에 나오므로 미리 모아 둠)
+    buy_hold = {r["asset"]: r["quality"] for r in summary_rows if r["model"].startswith("Baseline")}
+    for r in summary_rows:
+        q = r["quality"]
+        if r["model"].startswith("Baseline"):
+            print(
+                f"| {r['asset']} | _Buy & Hold (계속 보유)_ | - | - | - | 100% "
+                f"| {_fmt(q.get('buy_hold_return'), '+.1%')} | {_fmt(q.get('buy_hold_sharpe'), '.2f')} | - |"
+            )
+            continue
+        ci = (
+            f"[{q['auc_ci_low']:.3f}, {q['auc_ci_high']:.3f}]"
+            if q.get("auc_ci_low") is not None
+            else "-"
+        )
+        m_label = f"**{r['model']}**" if r["model"] == "Ensemble" else r["model"]
+        print(
+            f"| {r['asset']} | {m_label} | {_fmt(q.get('direction_auc'), '.4f')} | {_fmt(q.get('down_move_auc'), '.4f')} "
+            f"| {ci} | {_fmt(q.get('exposure'), '.0%')} | {_fmt(q.get('strategy_return'), '+.1%')} "
+            f"| {_fmt(q.get('strategy_sharpe'), '.2f')} | {_fmt(q.get('random_pctile'), '.2f')} |"
+        )
+        if r["model"] == "Ensemble":
+            label = f"{r['asset']} Ensemble"
+            if q.get("auc_ci_low") is not None and q["auc_ci_low"] <= 0.5:
+                warnings_out.append(f"{label}: AUC 95% 신뢰구간 하한이 0.5 이하 (우연과 구분 불가)")
+            if q.get("direction_auc") is not None and q["direction_auc"] < 0.52:
+                warnings_out.append(f"{label}: 순수 방향 AUC {q['direction_auc']:.3f} (상승/하락 자체는 거의 못 맞힘)")
+            if q.get("down_move_auc") is not None and q["down_move_auc"] > 0.5:
+                warnings_out.append(
+                    f"{label}: 큰 하락 AUC {q['down_move_auc']:.3f} > 0.5 (상승 확률이 변동성 신호를 겸함)"
+                )
+            bh = buy_hold.get(r["asset"], {})
+            if q.get("strategy_sharpe") is not None and bh.get("buy_hold_sharpe") is not None:
+                if q["strategy_sharpe"] < bh["buy_hold_sharpe"]:
+                    warnings_out.append(
+                        f"{label}: 전략 Sharpe {q['strategy_sharpe']:.2f} < 계속 보유 {bh['buy_hold_sharpe']:.2f}"
+                    )
+    if warnings_out:
+        print("\n⚠️ 방향성·경제성 주의:")
+        for w in warnings_out:
+            print(f"- {w}")
+
+
 def run_benchmark(use_yfinance: bool = False, fast_mode: bool = False):
     print("=" * 72)
     print("📈 StockPred-ML 정규 학습 및 벤치마크 평가 파이프라인")
@@ -110,6 +175,7 @@ def run_benchmark(use_yfinance: bool = False, fast_mode: bool = False):
                     "threshold": metrics["best_threshold"],
                     "hit_20d": bt_20["hit_ratio_pct"] if model_name == "Ensemble" else None,
                     "hit_60d": bt_60["hit_ratio_pct"] if model_name == "Ensemble" else None,
+                    "quality": metrics,
                 }
             )
 
@@ -126,6 +192,7 @@ def run_benchmark(use_yfinance: bool = False, fast_mode: bool = False):
                 "threshold": None,
                 "hit_20d": _baseline_hit_ratio(completed_targets, majority, 20),
                 "hit_60d": _baseline_hit_ratio(completed_targets, majority, 60),
+                "quality": baseline,
             }
         )
 
@@ -171,6 +238,8 @@ def run_benchmark(use_yfinance: bool = False, fast_mode: bool = False):
     below = [f"{r['asset']} {r['model']}" for r in summary_rows if r["acc_delta"] is not None and r["acc_delta"] < 0]
     if below:
         print(f"\n⚠️ 기준선보다 Accuracy가 낮은 모델: {', '.join(below)}")
+
+    _print_signal_quality_table(summary_rows)
 
     print("\n### 🔍 상위 5개 핵심 피처 중요도 (XGBoost 기준)")
     for asset_name, feats in feature_top5_map.items():
